@@ -37,7 +37,24 @@ MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "50"))
 ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "").strip()
 _ENGINE_STATUS: dict = {}
 
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
+app = FastAPI()
+
+origins = [
+    "https://originx-updated-frontend.vercel.app",
+    "http://localhost:5500",
+    "http://127.0.0.1:5500",
+]
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=origins,  # Or ["*"] if allow_credentials=False
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     # Load models once at startup (in a worker thread) so the first request isn't slow
