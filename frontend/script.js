@@ -1,5 +1,5 @@
 (function () {
-  const API_BASE_URL = 'http://127.0.0.1:8000/api';
+  const API_BASE_URL = 'https://origin-x-updated.onrender.com/api';
 
   const STORAGE_KEYS = {
     THEME: 'csm_kings_theme_mode',
