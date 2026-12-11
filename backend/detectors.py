@@ -13,6 +13,7 @@ Evidence is fused in tiers, strongest first:
 A missing watermark is NOT evidence of authenticity, so "no watermark found" never
 produces a confident "human" verdict by itself.
 """
+from contextlib import nullcontext
 import hashlib
 import io
 import json
@@ -30,11 +31,19 @@ from typing import Any, Dict, List, Optional, Tuple
 import cv2
 import librosa
 import numpy as np
-import torch
 from PIL import Image, ImageFilter, ImageOps
-from torchvision import transforms
 
 Image.MAX_IMAGE_PIXELS = 120_000_000  # decompression-bomb guard
+
+# --- Optional PyTorch / TorchVision -----------------------------------------
+try:
+    import torch
+    from torchvision import transforms
+    HAS_TORCH = True
+except ImportError:
+    torch = None  # type: ignore[assignment]
+    transforms = None  # type: ignore[assignment]
+    HAS_TORCH = False
 
 # --- Optional libraries -------------------------------------------------------
 try:
@@ -72,13 +81,13 @@ try:
         AutoModelForSequenceClassification,
         AutoTokenizer,
     )
-    HAS_TRANSFORMERS = True
+    HAS_TRANSFORMERS = HAS_TORCH
 except ImportError:
     HAS_TRANSFORMERS = False
 
 try:
     from audioseal import AudioSeal
-    HAS_AUDIOSEAL = True
+    HAS_AUDIOSEAL = HAS_TORCH
 except ImportError:
     HAS_AUDIOSEAL = False
 
@@ -96,15 +105,15 @@ except ImportError:
 
 try:
     from models import AudioDeepfakeDetector, ImageDeepfakeDetector, VideoDeepfakeDetector
-    HAS_LOCAL_MODELS = True
+    HAS_LOCAL_MODELS = HAS_TORCH
 except ImportError:
     HAS_LOCAL_MODELS = False
 
 # --- Config -------------------------------------------------------------------
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu") if HAS_TORCH else None
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-LOCAL_TORCH = os.getenv("ENABLE_LOCAL_TORCH", "1") != "0"          # respects generate_env.py
-GEMINI_OPINION = os.getenv("ENABLE_GEMINI_AI_CHECK", "0") == "1"   # off by default: uploads media to Google
+LOCAL_TORCH = HAS_TORCH and (os.getenv("ENABLE_LOCAL_TORCH", "1") != "0")  # respects generate_env.py
+GEMINI_OPINION = os.getenv("ENABLE_GEMINI_AI_CHECK", "0") == "1"              # off by default: uploads media to Google
 AUDIOSEAL_THRESHOLD = float(os.getenv("AUDIOSEAL_THRESHOLD", "0.70"))
 
 # Pretrained detectors used when you have no trained .pth weights of your own.
@@ -120,11 +129,19 @@ _MODEL_CACHE: Dict[str, Any] = {"loaded": False, "img": None, "vid": None, "aud"
 _AUDIOSEAL_CACHE: Dict[str, Any] = {"loaded": False, "det": None}
 _HF: Dict[str, Any] = {}
 
-IMG_TRANSFORM = transforms.Compose([
-    transforms.Resize((224, 224)),
-    transforms.ToTensor(),
-    transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
-])
+IMG_TRANSFORM = (
+    transforms.Compose([
+        transforms.Resize((224, 224)),
+        transforms.ToTensor(),
+        transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+    ])
+    if (HAS_TORCH and transforms is not None)
+    else None
+)
+
+
+def _no_grad():
+    return torch.inference_mode() if HAS_TORCH else nullcontext()
 
 
 # ==============================================================================
@@ -223,7 +240,7 @@ def _get_vision_audio_models():
     with _LOCK:
         if _MODEL_CACHE["loaded"]:
             return _MODEL_CACHE["img"], _MODEL_CACHE["vid"], _MODEL_CACHE["aud"]
-        if HAS_LOCAL_MODELS and LOCAL_TORCH:
+        if HAS_LOCAL_MODELS and LOCAL_TORCH and DEVICE is not None:
             specs = (
                 ("img", ImageDeepfakeDetector, "image_detector.pth"),
                 ("vid", VideoDeepfakeDetector, "video_detector.pth"),
@@ -254,7 +271,7 @@ def _get_nlp_text_detector():
     with _LOCK:
         if _TEXT_CACHE["loaded"]:
             return _TEXT_CACHE["tok"], _TEXT_CACHE["model"], _TEXT_CACHE["name"]
-        if HAS_TRANSFORMERS:
+        if HAS_TRANSFORMERS and DEVICE is not None:
             name = os.getenv("TEXT_DETECTOR_MODEL", "roberta-base-openai-detector")
             try:
                 _TEXT_CACHE["tok"] = AutoTokenizer.from_pretrained(name)
@@ -271,7 +288,7 @@ def _get_audioseal():
         return _AUDIOSEAL_CACHE["det"]
     with _LOCK:
         if not _AUDIOSEAL_CACHE["loaded"]:
-            if HAS_AUDIOSEAL:
+            if HAS_AUDIOSEAL and DEVICE is not None:
                 try:
                     _AUDIOSEAL_CACHE["det"] = AudioSeal.load_detector("audioseal_detector_16bits").to(DEVICE).eval()
                 except Exception as exc:
@@ -310,7 +327,7 @@ def _load_hf_image_models() -> List[Dict[str, Any]]:
         if "image" in _HF:
             return _HF["image"]
         found: List[Dict[str, Any]] = []
-        if HAS_TRANSFORMERS and HF_ENABLED:
+        if HAS_TRANSFORMERS and HF_ENABLED and DEVICE is not None:
             for name in [n.strip() for n in IMAGE_HF_MODELS.split(",") if n.strip()]:
                 try:
                     proc = AutoImageProcessor.from_pretrained(name)
@@ -334,7 +351,7 @@ def _load_hf_audio_model() -> Optional[Dict[str, Any]]:
         if "audio" in _HF:
             return _HF["audio"]
         entry = None
-        if HAS_TRANSFORMERS and HF_ENABLED and AUDIO_HF_MODEL.strip():
+        if HAS_TRANSFORMERS and HF_ENABLED and DEVICE is not None and AUDIO_HF_MODEL.strip():
             name = AUDIO_HF_MODEL.strip()
             try:
                 fe = AutoFeatureExtractor.from_pretrained(name)
@@ -352,11 +369,13 @@ def _load_hf_audio_model() -> Optional[Dict[str, Any]]:
 
 
 def _hf_image_probs(images: List[Image.Image]) -> List[Tuple[str, float]]:
+    if not HAS_TORCH or DEVICE is None:
+        return []
     out: List[Tuple[str, float]] = []
     for e in _load_hf_image_models():
         try:
             inputs = e["proc"](images=images, return_tensors="pt").to(DEVICE)
-            with torch.inference_mode():
+            with _no_grad():
                 probs = torch.softmax(e["model"](**inputs).logits, dim=-1)[:, e["ai_idx"]]
             out.append((e["name"], float(probs.mean().item())))
         except Exception as exc:
@@ -365,6 +384,8 @@ def _hf_image_probs(images: List[Image.Image]) -> List[Tuple[str, float]]:
 
 
 def _hf_audio_probs(windows: List[np.ndarray]) -> List[Tuple[str, float]]:
+    if not HAS_TORCH or DEVICE is None:
+        return []
     e = _load_hf_audio_model()
     if e is None or not windows:
         return []
@@ -372,7 +393,7 @@ def _hf_audio_probs(windows: List[np.ndarray]) -> List[Tuple[str, float]]:
         inputs = e["fe"]([w.astype(np.float32) for w in windows], sampling_rate=16000,
                          return_tensors="pt", padding=True)
         inputs = {k: v.to(DEVICE) for k, v in inputs.items()}
-        with torch.inference_mode():
+        with _no_grad():
             probs = torch.softmax(e["model"](**inputs).logits, dim=-1)[:, e["ai_idx"]]
         return [(e["name"], float(probs.mean().item()))]
     except Exception as exc:
@@ -383,7 +404,7 @@ def _hf_audio_probs(windows: List[np.ndarray]) -> List[Tuple[str, float]]:
 def warmup() -> Dict[str, Any]:
     """Call once at server start so the first user request isn't slow. Never raises."""
     status: Dict[str, Any] = {
-        "c2pa": HAS_C2PA, "invisible_watermark": HAS_IMWATERMARK,
+        "c2pa": HAS_C2PA, "invisible_watermark": HAS_IMWATERMARK, "torch": HAS_TORCH,
         "scan_text_here_ocr": [e for e, ok in (("gemini", bool(_get_genai_client())), ("rapidocr", HAS_RAPIDOCR),
                                                ("tesseract", HAS_PYTESSERACT)) if ok] or ["browser_tesseract_js"],
     }
@@ -419,10 +440,8 @@ AI_GENERATOR_RE = re.compile(
     r"microsoft designer|meta ai|imagine with meta|canva magic|elevenlabs|suno|udio|stable audio)\b",
     re.I,
 )
-# Validation codes that mean the content/claim was altered after signing (hard failure) ...
 _C2PA_TAMPER_RE = re.compile(r"(mismatch|hash\.|claimSignature|signature\.invalid|manifest\.(?:missing|inaccessible)|"
                              r"timeStamp\.mismatch|assertion\.(?:missing|undeclared|outsideManifest))", re.I)
-# ... versus trust-list / expiry problems, which do NOT mean tampering.
 _C2PA_TRUST_RE = re.compile(r"(untrusted|expired|notYetValid|ocsp|revoked|timeStamp\.untrusted|signingCredential)", re.I)
 
 _MAGIC_EXT = (
@@ -440,8 +459,6 @@ _EXT_MIME = {
 
 
 def _sniff_ext(data: bytes) -> Optional[str]:
-    """Real container type from magic bytes. Upload filenames/extensions are often wrong or missing,
-    and the C2PA reader refuses a file whose extension disagrees with its content."""
     head = data[:16]
     if head[:4] == b"RIFF":
         return ".webp" if head[8:12] == b"WEBP" else ".avi" if head[8:12] == b"AVI " else ".wav"
@@ -462,13 +479,6 @@ def _sniff_ext(data: bytes) -> Optional[str]:
     return None
 
 
-def _manifest_text(obj: Any) -> str:
-    try:
-        return json.dumps(obj, default=str).lower()
-    except Exception:
-        return str(obj).lower()
-
-
 def _agent_name(agent: Any) -> str:
     if isinstance(agent, dict):
         return str(agent.get("name") or agent.get("software_agent") or "")
@@ -476,10 +486,6 @@ def _agent_name(agent: Any) -> str:
 
 
 def _scan_one_manifest(m: Dict[str, Any]) -> Tuple[List[str], List[str], List[str]]:
-    """Returns (digital source types, AI generator names, camera/device claims) for ONE manifest.
-    Only real digitalSourceType / softwareAgent / generator fields count: scanning the whole JSON for
-    'c2pa.ai' would flag ordinary camera/Adobe files whose manifests carry the training-mining
-    assertion 'c2pa.ai_generative_training: notAllowed'."""
     source_types: List[str] = []
     ai_agents: List[str] = []
     capture_agents: List[str] = []
@@ -504,7 +510,6 @@ def _scan_one_manifest(m: Dict[str, Any]) -> Tuple[List[str], List[str], List[st
                     continue
                 agent = _agent_name(act.get("softwareAgent"))
                 consider_source(str(act.get("digitalSourceType", "")), agent)
-                # parameters.digitalSourceType appears in some v2 writers
                 params = act.get("parameters") or {}
                 if isinstance(params, dict):
                     consider_source(str(params.get("digitalSourceType", "")), agent)
@@ -526,7 +531,6 @@ def _scan_one_manifest(m: Dict[str, Any]) -> Tuple[List[str], List[str], List[st
 
 
 def _read_c2pa_store(file_path: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    """Returns (store_json, error). store None + error None means 'no manifest present'."""
     def _from_reader(reader) -> Optional[Dict[str, Any]]:
         if reader is None:
             return None
@@ -541,11 +545,10 @@ def _read_c2pa_store(file_path: str) -> Tuple[Optional[Dict[str, Any]], Optional
                     pass
 
     last_err: Optional[str] = None
-    attempts = []
-    # 1) path-based (library infers format from extension; we write the sniffed extension)
-    attempts.append(lambda: _from_reader(
-        c2pa.Reader.try_create(file_path) if hasattr(c2pa.Reader, "try_create") else c2pa.Reader(file_path)))
-    # 2) stream + explicit mime, in case the path form is unsupported by this c2pa-python version
+    attempts = [
+        lambda: _from_reader(
+            c2pa.Reader.try_create(file_path) if hasattr(c2pa.Reader, "try_create") else c2pa.Reader(file_path))
+    ]
     ext = os.path.splitext(file_path)[1].lower()
     mime = _EXT_MIME.get(ext)
     if mime:
@@ -558,20 +561,15 @@ def _read_c2pa_store(file_path: str) -> Tuple[Optional[Dict[str, Any]], Optional
         try:
             store = attempt()
             return store, None
-        except Exception as exc:  # ManifestNotFound / unsupported / corrupt
+        except Exception as exc:
             msg = f"{type(exc).__name__}: {exc}"
             last_err = msg
             if "manifestnotfound" in msg.lower() or "no jumbf" in msg.lower():
-                return None, None  # definitively absent: don't retry
+                return None, None
     return None, last_err
 
 
-_RAW_C2PA_MARKERS = (b"c2pa", b"jumb", b"cai")
-
-
 def _raw_c2pa_probe(file_path: str) -> Dict[str, Any]:
-    """Fallback when the C2PA library is missing or cannot parse the container: look for JUMBF/C2PA
-    boxes and a declared AI source type in the raw bytes. Unverified, so it is only a hint."""
     try:
         size = os.path.getsize(file_path)
         with open(file_path, "rb") as fh:
@@ -589,16 +587,6 @@ def _raw_c2pa_probe(file_path: str) -> Dict[str, Any]:
 
 
 def check_c2pa_manifest(file_path: str) -> Dict[str, Any]:
-    """C2PA Content Credentials check.
-
-    Returns the original keys (found, signature_valid, ai_provenance_detected, camera_capture_claimed,
-    generator, digital_source_types, details) plus:
-      trusted            signer chains to a trusted CA (validation_state == 'Trusted')
-      tampered           content/claim hashes no longer match what was signed
-      derived_from_ai    AI origin found only in an ingredient (e.g. an AI image that was resized/edited)
-      confidence         0-1 reliability of an AI claim, used by _provenance_decision
-      validation_codes   raw failure codes, for the UI / debugging
-    """
     base = {"checked": HAS_C2PA, "found": False, "signature_valid": None, "trusted": False, "tampered": False,
             "ai_provenance_detected": False, "derived_from_ai": False, "camera_capture_claimed": False,
             "generator": "", "digital_source_types": [], "validation_codes": [], "confidence": 0.0,
@@ -607,7 +595,6 @@ def check_c2pa_manifest(file_path: str) -> Dict[str, Any]:
     store, error = (None, "c2pa-python not installed") if not HAS_C2PA else _read_c2pa_store(file_path)
 
     if store is None:
-        # Library missing or unable to parse: fall back to a raw JUMBF probe so declared AI isn't missed.
         probe = _raw_c2pa_probe(file_path)
         if probe["present"]:
             base.update(found=True, ai_provenance_detected=probe["ai"], confidence=0.88 if probe["ai"] else 0.0,
@@ -631,7 +618,6 @@ def check_c2pa_manifest(file_path: str) -> Dict[str, Any]:
     active_id = store.get("active_manifest")
     active = manifests.get(active_id, {}) or {}
 
-    # ---- validation: separate "tampered" from "just not on the trust list" ----------------------
     state = str(store.get("validation_state", "")).strip().lower()
     codes: List[str] = []
     results = store.get("validation_results") or {}
@@ -640,16 +626,15 @@ def check_c2pa_manifest(file_path: str) -> Dict[str, Any]:
             for item in bucket.get("failure", []) or []:
                 if isinstance(item, dict) and item.get("code"):
                     codes.append(str(item["code"]))
-    for item in store.get("validation_status", []) or []:  # older c2pa-python layout
+    for item in store.get("validation_status", []) or []:
         if isinstance(item, dict) and item.get("code") and item["code"] not in codes:
             codes.append(str(item["code"]))
     codes = list(dict.fromkeys(codes))
     tamper_codes = [c for c in codes if _C2PA_TAMPER_RE.search(c) and not _C2PA_TRUST_RE.search(c)]
     tampered = bool(tamper_codes) or (state == "invalid" and not codes)
     trusted = state == "trusted" and not tampered
-    signature_valid = not tampered  # untrusted/expired signers are intact but unverified, not tampered
+    signature_valid = not tampered
 
-    # ---- evidence across active manifest + ingredients ---------------------------------------
     all_sources: List[str] = []
     ai_active: List[str] = []
     ai_ingredient: List[str] = []
@@ -673,8 +658,6 @@ def check_c2pa_manifest(file_path: str) -> Dict[str, Any]:
     if (ai_flagged or derived) and (not generator or not AI_GENERATOR_RE.search(generator)) and ai_name:
         generator = ai_name if "declared" not in ai_name.lower() else (generator or ai_name)
 
-    # A signed camera capture only counts as strong "real photo" evidence if the signer is trusted
-    # (anyone can self-sign a manifest that claims digitalCapture).
     capture = bool(capture_active) and signature_valid and trusted and not tampered and not (ai_flagged or derived)
 
     status = ("trusted signer" if trusted else "valid signature" if signature_valid and not tampered
@@ -727,7 +710,7 @@ def check_image_metadata(src: Image.Image, raw: bytes) -> Dict[str, Any]:
             if m:
                 hits.append(f"{k}: {m.group(0)}")
         exif = src.getexif()
-        for tag in (0x0131, 0x010E, 0x013B):  # Software, ImageDescription, Artist
+        for tag in (0x0131, 0x010E, 0x013B):
             val = exif.get(tag)
             if isinstance(val, str) and META_AI_RE.search(val):
                 hits.append(f"EXIF {hex(tag)}: {META_AI_RE.search(val).group(0)}")
@@ -764,9 +747,6 @@ def check_audio_metadata(path: str) -> Dict[str, Any]:
 # Tier 2: invisible watermarks (image / video frames) and AudioSeal
 # ==============================================================================
 
-# Only decode payloads we actually know. The old check accepted ANY 3+ printable bytes
-# decoded from ANY image, which fires on random noise. Matching a known payload with
-# >=90% bit accuracy has a false-positive rate around 1e-8 for 48 bits.
 _SD_V1_BITS = np.unpackbits(np.frombuffer(b"StableDiffusionV1", dtype=np.uint8))
 _SDV2_BITS = np.unpackbits(np.frombuffer(b"SDV2", dtype=np.uint8))
 _SDXL_BITS = np.array([int(b) for b in bin(0b101100111110110010010000011110111011000110011110)[2:]], dtype=np.uint8)
@@ -774,14 +754,13 @@ KNOWN_DWTDCT_PAYLOADS = (
     ("Stable Diffusion v1/v2 (invisible-watermark)", _SD_V1_BITS),
     ("Stable Diffusion v2 (invisible-watermark)", _SDV2_BITS),
     ("Stable Diffusion XL (invisible-watermark)", _SDXL_BITS),
-)  # add more (name, bit-array) pairs here as you learn other generators' payloads
+)
 
 
 def check_invisible_watermark(bgr: np.ndarray, max_side: int = 4096) -> Optional[Dict[str, Any]]:
     if not HAS_IMWATERMARK:
         return None
     h, w = bgr.shape[:2]
-    # Do NOT resize: scaling destroys DWT-DCT payloads. Skip sizes the decoder can't handle.
     if min(h, w) < 256 or max(h, w) > max_side:
         return None
     for name, bits in KNOWN_DWTDCT_PAYLOADS:
@@ -796,12 +775,14 @@ def check_invisible_watermark(bgr: np.ndarray, max_side: int = 4096) -> Optional
 
 
 def _audioseal_score(windows: List[np.ndarray]) -> Optional[float]:
+    if not HAS_TORCH or DEVICE is None:
+        return None
     det = _get_audioseal()
     if det is None or not windows:
         return None
     try:
         wav = torch.tensor(np.stack(windows), dtype=torch.float32).unsqueeze(1).to(DEVICE)
-        with torch.inference_mode():
+        with _no_grad():
             result, _ = det.detect_watermark(wav, sample_rate=16000)
         return float(result.max().item())
     except Exception:
@@ -813,17 +794,11 @@ def _audioseal_score(windows: List[np.ndarray]) -> Optional[float]:
 # ==============================================================================
 
 _TAG_RE = re.compile("[\U000E0000-\U000E007F]")
-_FLAG_SEQ_RE = re.compile("\U0001F3F4[\U000E0020-\U000E007F]+")  # e.g. England/Scotland flag emoji
+_FLAG_SEQ_RE = re.compile("\U0001F3F4[\U000E0020-\U000E007F]+")
 _HIDDEN_BETWEEN_ASCII = {"\u200b", "\u200c", "\u200d", "\u2060", "\u2062", "\u2063", "\u2064", "\u180e", "\ufeff"}
 
 
 def _detect_hidden_unicode(text: str) -> Dict[str, Any]:
-    """
-    Zero-width joiners are REQUIRED in Telugu/Hindi/Persian/emoji text, so the old
-    'any 6 zero-width chars' rule produced false positives on Indic scripts. Here an
-    invisible char only counts when it sits between two plain ASCII characters (where it
-    has no linguistic purpose), plus Unicode 'tag' characters used for ASCII smuggling.
-    """
     text = _FLAG_SEQ_RE.sub("", text)
     tag_count = len(_TAG_RE.findall(text))
     n = len(text)
@@ -854,6 +829,8 @@ def _stylometrics(text: str) -> Dict[str, Any]:
 
 
 def _predict_nlp(text: str) -> Optional[Dict[str, Any]]:
+    if not HAS_TORCH or DEVICE is None:
+        return None
     tok, model, name = _get_nlp_text_detector()
     if tok is None or model is None:
         return None
@@ -863,7 +840,7 @@ def _predict_nlp(text: str) -> Optional[Dict[str, Any]]:
     max_len, stride = 510, 256
     chunks = [ids[i:i + max_len] for i in range(0, max(1, len(ids) - 64), stride)] or [ids[:max_len]]
     chunks = [c for c in chunks if len(c) >= 64] or chunks[:1]
-    if len(chunks) > 16:  # sample evenly across the document instead of only the first 8 chunks
+    if len(chunks) > 16:
         chunks = [chunks[int(i)] for i in np.linspace(0, len(chunks) - 1, 16)]
 
     id2label = {int(k): str(v).lower() for k, v in getattr(model.config, "id2label", {}).items()}
@@ -881,7 +858,7 @@ def _predict_nlp(text: str) -> Optional[Dict[str, Any]]:
     width = max(len(s) for s in seqs)
     input_ids = torch.tensor([s + [pad] * (width - len(s)) for s in seqs], device=DEVICE)
     mask = torch.tensor([[1] * len(s) + [0] * (width - len(s)) for s in seqs], device=DEVICE)
-    with torch.inference_mode():  # one batched forward pass instead of a Python loop
+    with _no_grad():
         probs = torch.softmax(model(input_ids=input_ids, attention_mask=mask).logits, dim=-1)[:, ai_idx]
     arr = probs.cpu().numpy().astype(float)
     return {"model_name": name, "nlp_ai_prob": round(0.75 * arr.mean() + 0.25 * arr.max(), 4),
@@ -905,7 +882,6 @@ def analyze_text(text: str) -> Dict[str, Any]:
         signals.append(f"Stylometrics - burstiness {style['burstiness']}, type-token ratio {style['ttr']}")
 
     if hidden["detected"]:
-        # Honest label: some copy/paste tools also insert these characters.
         return _result("text", "Submitted Text", 0.92, "hidden_unicode_marker",
                        "Likely AI-Generated (Hidden Unicode Marker Found)", signals,
                        wm_detected=True, wm_type="Hidden Unicode", generator="Hidden-Unicode Watermark",
@@ -918,7 +894,6 @@ def analyze_text(text: str) -> Dict[str, Any]:
                        inconclusive=True, nlp_details=nlp, stylometrics=style)
 
     p = _fuse([(nlp["nlp_ai_prob"], 1.0), (style["heuristic_ai_prob"], 0.25)])
-    # Shrink toward 0.5 when the classifier is out of its depth (short text / non-English).
     reliability = min(1.0, words / 150.0) * (1.0 if latin_ratio >= 0.8 else 0.4)
     p = 0.5 + (p - 0.5) * reliability
     if latin_ratio < 0.8:
@@ -931,16 +906,11 @@ def analyze_text(text: str) -> Dict[str, Any]:
 
 # ==============================================================================
 # "Scan-Text Here" OCR
-#   Engine chain (best first): Gemini Vision -> RapidOCR (offline) -> Tesseract (offline)
-#   -> browser Tesseract.js (the frontend falls back when this returns empty text).
-#   Every engine gets an orientation-fixed, contrast-normalised image, and every result goes
-#   through the same cleanup so hyphenation / ligature / spacing artefacts don't reach the
-#   AI-text detector as noise.
 # ==============================================================================
 
 OCR_GEMINI_MODELS = [m.strip() for m in os.getenv("OCR_GEMINI_MODELS", "gemini-2.5-flash").split(",") if m.strip()]
-OCR_GEMINI_TIMEOUT = float(os.getenv("OCR_GEMINI_TIMEOUT", "25"))   # seconds before falling back to offline OCR
-OCR_CACHE_SIZE = int(os.getenv("OCR_CACHE_SIZE", "32"))             # identical re-scans return instantly
+OCR_GEMINI_TIMEOUT = float(os.getenv("OCR_GEMINI_TIMEOUT", "25"))
+OCR_CACHE_SIZE = int(os.getenv("OCR_CACHE_SIZE", "32"))
 OCR_PROMPT = (
     "You are a precise OCR engine. Transcribe ALL text visible in this image exactly as written.\n"
     "Rules: the photo may be rotated, skewed, curved, shadowed or low-light - read it anyway; keep the natural "
@@ -959,11 +929,7 @@ _COMMON_SHORT = {"a", "i", "an", "as", "at", "be", "by", "do", "go", "he", "if",
                  "no", "of", "on", "or", "so", "to", "up", "us", "we", "ok", "oh"}
 
 
-# --- text quality + clean-up --------------------------------------------------------------------
-
 def _ocr_quality(text: str) -> float:
-    """0-1 'does this look like real language?' score. Used to choose between engines and to detect a
-    sideways / upside-down / garbage read. Cheap heuristic: share of plausible word tokens, minus symbol noise."""
     toks = text.split()
     if not toks:
         return 0.0
@@ -983,55 +949,48 @@ def _ocr_quality(text: str) -> float:
 
 
 def _fix_ocr_confusions(text: str) -> str:
-    """Conservative repairs of classic OCR slips. Only touches patterns that are almost never intentional."""
     def fix_token(m: "re.Match") -> str:
         tok = m.group(0)
         digits = [(i, c) for i, c in enumerate(tok) if c.isdigit()]
         if len(tok) >= 4 and len(digits) == 1 and 0 < digits[0][0] < len(tok) - 1:
             i, c = digits[0]
             others = tok[:i] + tok[i + 1:]
-            if c in "01" and others.isalpha() and others.islower():     # wor1d -> world, b0ok -> book
+            if c in "01" and others.isalpha() and others.islower():
                 return tok[:i] + ("o" if c == "0" else "l") + tok[i + 1:]
         return tok
 
     out = []
     for line in text.split("\n"):
-        line = re.sub(r"(?<=[a-z])\|(?=[a-z])", "l", line)                 # He|lo -> Hello
+        line = re.sub(r"(?<=[a-z])\|(?=[a-z])", "l", line)
         line = re.sub(r"\b[A-Za-z0-9]+\b", fix_token, line)
-        line = re.sub(r"(?<=[A-Za-z])\s+([,;!?])", r"\1", line)            # "word ," -> "word,"
+        line = re.sub(r"(?<=[A-Za-z])\s+([,;!?])", r"\1", line)
         line = re.sub(r"(?<=[a-z])\s+\.$", ".", line)
-        line = re.sub(r"(?<=[a-z])([,;!?])(?=[A-Za-z])", r"\1 ", line)     # "word,Next" -> "word, Next"
-        if not re.search(r"[A-Za-z0-9]", line) and len(line.strip()) <= 3:  # stray ~ | ° lines from borders
+        line = re.sub(r"(?<=[a-z])([,;!?])(?=[A-Za-z])", r"\1 ", line)
+        if not re.search(r"[A-Za-z0-9]", line) and len(line.strip()) <= 3:
             line = ""
         out.append(line)
     return "\n".join(out)
 
 
 def _clean_ocr_text(text: str) -> str:
-    """Normalises OCR output without changing meaning."""
     if not text:
         return ""
     t = unicodedata.normalize("NFC", text.replace("\r\n", "\n").replace("\r", "\n"))
     for k, v in _LIGATURES.items():
         t = t.replace(k, v)
-    t = re.sub(r"^```[a-z]*\n|\n```\s*$", "", t.strip())                # model wrapped output in a code fence
+    t = re.sub(r"^```[a-z]*\n|\n```\s*$", "", t.strip())
     t = re.sub(r"^(?:here(?:'s| is| are)[^\n]{0,60}:|sure[,!.][^\n]{0,60}:|transcri\w+[^\n]{0,40}:)\s*\n+", "",
-               t, flags=re.I)                                           # chatty LLM preamble
-    t = re.sub(r"(?<=[A-Za-z])-\n(?=[a-z])", "", t)                      # re-join "recog-\nnition"
+               t, flags=re.I)
+    t = re.sub(r"(?<=[A-Za-z])-\n(?=[a-z])", "", t)
     t = re.sub(r"[ \t]+\n", "\n", t)
     t = re.sub(r"[ \t]{2,}", " ", t)
-    # Soft-wrapped lines inside a paragraph: join when the line has no terminal punctuation and the
-    # next line continues in lower case. Real paragraph breaks (blank lines) are preserved.
     t = re.sub(r"(?<![.!?:;\"')\]\n])\n(?=[a-z])", " ", t)
     t = _fix_ocr_confusions(t)
     t = re.sub(r"\n{3,}", "\n\n", t)
     return t.strip()
 
 
-# --- image preparation --------------------------------------------------------------------------
-
 def _ocr_prepare(file_bytes: bytes) -> Image.Image:
-    """Orientation-fix (EXIF), flatten transparency, size to the OCR sweet spot, normalise contrast."""
     img = Image.open(io.BytesIO(file_bytes))
     img.load()
     img = ImageOps.exif_transpose(img)
@@ -1043,10 +1002,10 @@ def _ocr_prepare(file_bytes: bytes) -> Image.Image:
         img = img.convert("RGB")
     w, h = img.size
     longest = max(w, h)
-    if longest < 1600:                       # tiny screenshots / thumbnails: more pixels per glyph
+    if longest < 1600:
         s = min(3.0, 2000 / max(1, longest))
         img = img.resize((int(w * s), int(h * s)), Image.Resampling.LANCZOS)
-    elif longest > 3000:                     # huge phone photos: cap for speed, glyphs stay readable
+    elif longest > 3000:
         s = 3000 / longest
         img = img.resize((int(w * s), int(h * s)), Image.Resampling.LANCZOS)
     img = ImageOps.autocontrast(img, cutoff=0.5)
@@ -1054,8 +1013,6 @@ def _ocr_prepare(file_bytes: bytes) -> Image.Image:
 
 
 def _ocr_auto_rotate(img: Image.Image) -> Image.Image:
-    """Fixes sideways / upside-down pages for the offline engines using Tesseract's orientation detector
-    (needs osd.traineddata; silently skipped when unavailable)."""
     if not HAS_PYTESSERACT:
         return img
     try:
@@ -1071,13 +1028,11 @@ def _ocr_auto_rotate(img: Image.Image) -> Image.Image:
 
 
 def _ocr_gray(img: Image.Image) -> np.ndarray:
-    """Grayscale -> (denoise only if the photo is actually noisy) -> CLAHE -> small-angle deskew."""
     gray = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2GRAY)
     longest = max(gray.shape)
     if longest > 2600:
         f = 2600 / longest
         gray = cv2.resize(gray, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
-    # Denoising is the slowest step; skip it for clean scans/screenshots.
     noise = float(np.std(gray.astype(np.float32) - cv2.medianBlur(gray, 3).astype(np.float32)))
     if noise > 5.5:
         gray = cv2.fastNlMeansDenoising(gray, None, h=min(12, 5 + noise), templateWindowSize=7, searchWindowSize=15)
@@ -1091,7 +1046,7 @@ def _ocr_gray(img: Image.Image) -> np.ndarray:
             angle = cv2.minAreaRect(coords)[-1]
             angle = angle - 90 if angle > 45 else angle
             angle = -(90 + angle) if angle < -45 else angle
-            if 0.4 < abs(angle) <= 15:       # ignore noise and wild estimates
+            if 0.4 < abs(angle) <= 15:
                 h, w = gray.shape
                 m = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1.0)
                 gray = cv2.warpAffine(gray, m, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
@@ -1100,10 +1055,7 @@ def _ocr_gray(img: Image.Image) -> np.ndarray:
     return gray
 
 
-# --- engines ------------------------------------------------------------------------------------
-
 def _ocr_encode_for_llm(img: Image.Image) -> Tuple[bytes, str]:
-    """JPEG (q92) capped at 2600 px: ~5-10x smaller upload than PNG with no loss that matters for text."""
     w, h = img.size
     longest = max(w, h)
     if longest > 2600:
@@ -1131,7 +1083,7 @@ def _ocr_gemini(img: Image.Image) -> Optional[Dict[str, Any]]:
             text = _clean_ocr_text(resp.text or "")
             if text:
                 return {"text": text, "engine": "Gemini Vision OCR", "confidence": None}
-        except Exception as exc:                 # includes timeout -> fall through to offline engines
+        except Exception as exc:
             print(f"[WARN] Gemini OCR ({model}) failed: {exc}")
     return None
 
@@ -1149,8 +1101,6 @@ def _ocr_rapidocr(gray: np.ndarray) -> Optional[Dict[str, Any]]:
         result, _ = _RAPID["engine"](cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR))
         if not result:
             return None
-        # Group boxes into lines by vertical centre, read each line left-to-right, and insert a blank
-        # line where the vertical gap is clearly larger than normal line spacing (paragraph break).
         items = []
         for box, txt, score in result:
             ys = [pt[1] for pt in box]
@@ -1185,9 +1135,8 @@ def _ocr_tesseract(gray: np.ndarray) -> Optional[Dict[str, Any]]:
         return None
     try:
         best = None
-        for psm in (3, 6):                                    # auto layout, then single uniform block
+        for psm in (3, 6):
             cfg = f"--oem 1 --psm {psm} -c preserve_interword_spaces=1"
-            # ONE pass gives both words and confidences (previously OCR ran twice per psm).
             data = pytesseract.image_to_data(gray, lang="eng", config=cfg, output_type=pytesseract.Output.DICT)
             lines: Dict[tuple, List[str]] = {}
             confs: List[float] = []
@@ -1213,10 +1162,10 @@ def _ocr_tesseract(gray: np.ndarray) -> Optional[Dict[str, Any]]:
             if best is None or score > best["confidence"]:
                 best = {"text": _clean_ocr_text("\n".join(rows)), "engine": f"Tesseract psm{psm} (offline)",
                         "confidence": round(score, 1)}
-            if score >= 80:                                   # good enough - skip the second layout pass
+            if score >= 80:
                 break
         return best
-    except Exception as exc:                                  # binary not installed, etc.
+    except Exception as exc:
         print(f"[WARN] Tesseract failed: {exc}")
         return None
 
@@ -1227,8 +1176,6 @@ def _ocr_score(res: Dict[str, Any]) -> float:
 
 
 def _ocr_offline(img: Image.Image) -> Optional[Dict[str, Any]]:
-    """Runs the offline engines smartly: early exit when the first engine is clearly good, otherwise pick
-    the better of the two by confidence AND language quality; as a last resort try the other 3 rotations."""
     if not (HAS_RAPIDOCR or HAS_PYTESSERACT):
         return None
     img = _ocr_auto_rotate(img)
@@ -1257,8 +1204,6 @@ def _ocr_offline(img: Image.Image) -> Optional[Dict[str, Any]]:
                         break
     return best
 
-
-# --- public entry point -------------------------------------------------------------------------
 
 def _ocr_cache_get(key: str) -> Optional[Dict[str, Any]]:
     with _LOCK:
@@ -1303,7 +1248,6 @@ def extract_text_from_document_image(file_bytes: bytes, mime_type: str = "image/
         result["elapsed_ms"] = int((time.perf_counter() - t0) * 1000)
         _ocr_cache_put(key, result)
         return result
-    # Nothing server-side: the browser runs its own preprocessed Tesseract.js pass.
     return {"text": "", "engine": "fallback_client_tesseract", "confidence": None, "word_count": 0,
             "elapsed_ms": int((time.perf_counter() - t0) * 1000)}
 
@@ -1313,11 +1257,6 @@ def extract_text_from_document_image(file_bytes: bytes, mime_type: str = "image/
 # ==============================================================================
 
 def gemini_visual_opinion(file_path: str, mime_type: str) -> Dict[str, Any]:
-    """
-    A general-purpose LLM CANNOT verify a SynthID watermark from a prompt - it will guess.
-    So this is treated as a weak, opt-in opinion (ENABLE_GEMINI_AI_CHECK=1) and never as
-    verified provenance.
-    """
     client = _get_genai_client()
     if not GEMINI_OPINION or not client:
         return {"used": False, "ai_likelihood": None, "details": "Gemini opinion disabled"}
@@ -1345,8 +1284,6 @@ def gemini_visual_opinion(file_path: str, mime_type: str) -> Dict[str, Any]:
 
 
 def extract_pixel_frequency_texture_features(img: Image.Image) -> Dict[str, Any]:
-    """Weak heuristic. JPEG recompression and social-media resizing also move these numbers,
-    so it is kept as a low-weight tiebreaker, never a verdict on its own."""
     rgb = img.convert("RGB")
     w, h = rgb.size
     scale = min(1.0, 512 / max(w, h))
@@ -1372,7 +1309,6 @@ def extract_pixel_frequency_texture_features(img: Image.Image) -> Dict[str, Any]
     gx = np.diff(gray, axis=1, prepend=gray[:, :1])
     gy = np.diff(gray, axis=0, prepend=gray[:1, :])
     grad_mean = float(np.sqrt(gx ** 2 + gy ** 2).mean())
-    # Vectorised 8x8 patch std (replaces a slow nested Python loop)
     ph, pw = (gh // 8) * 8, (gw // 8) * 8
     patches = gray[:ph, :pw].reshape(ph // 8, 8, pw // 8, 8).transpose(0, 2, 1, 3).reshape(-1, 64)
     smooth = float(np.mean(patches.std(axis=1) < 0.015)) if patches.size else 0.0
@@ -1414,14 +1350,13 @@ def _provenance_decision(c2pa_res, wm, meta) -> Optional[Tuple[float, str, str, 
 
 
 def _neural_image_prob(img: Image.Image) -> Tuple[Optional[float], List[str]]:
-    """Local trained model (if you have weights) + pretrained HF detectors, averaged in logit space."""
     probs: List[float] = []
     notes: List[str] = []
     local, _, _ = _get_vision_audio_models()
-    if local is not None:
+    if HAS_TORCH and DEVICE is not None and IMG_TRANSFORM is not None and local is not None:
         t = IMG_TRANSFORM(img).unsqueeze(0)
-        batch = torch.cat([t, torch.flip(t, dims=[3])]).to(DEVICE)  # flip test-time augmentation
-        with torch.inference_mode():
+        batch = torch.cat([t, torch.flip(t, dims=[3])]).to(DEVICE)
+        with _no_grad():
             p = float(torch.sigmoid(local(batch)).mean().item())
         probs.append(p)
         notes.append(f"local ConvNeXt {p * 100:.1f}%")
@@ -1446,7 +1381,6 @@ def analyze_image(file_bytes: bytes, filename: str, mime_type: str) -> Dict[str,
         img = src.convert("RGB")
         bgr = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
 
-        # Slow / I/O-bound checks run in parallel while the main thread does model inference
         f_c2pa = _POOL.submit(check_c2pa_manifest, tmp_path)
         f_wm = _POOL.submit(check_invisible_watermark, bgr)
         f_gem = _POOL.submit(gemini_visual_opinion, tmp_path, mime_type) if GEMINI_OPINION else None
@@ -1478,7 +1412,6 @@ def analyze_image(file_bytes: bytes, filename: str, mime_type: str) -> Dict[str,
 
         capture = bool(c2pa_res.get("camera_capture_claimed"))
         if neural is None and not capture:
-            # A hand-written heuristic is not evidence. Say so instead of showing a made-up percentage.
             signals.append("Install/enable a trained detector (see IMAGE_HF_MODELS) for a real score")
             return _result("image", filename, 0.5, "inconclusive_no_trained_detector", INCONCLUSIVE_VERDICT,
                            signals, inconclusive=True, **extra)
@@ -1489,7 +1422,7 @@ def analyze_image(file_bytes: bytes, filename: str, mime_type: str) -> Dict[str,
         if gem["used"]:
             items.append((gem["ai_likelihood"] / 100, 0.25))
         if capture:
-            items.append((0.05, 2.0))  # signed camera capture is strong evidence of a real photo
+            items.append((0.05, 2.0))
         p = min(max(_fuse(items), 0.03), 0.95)
         mode = "hybrid_neural_ensemble" if neural is not None else "c2pa_camera_capture"
         human = "Likely Authentic (no AI watermark found; detectors lean human)"
@@ -1503,7 +1436,6 @@ def analyze_image(file_bytes: bytes, filename: str, mime_type: str) -> Dict[str,
 # ==============================================================================
 
 def _audio_windows(path: str, win: float = 5.0, n: int = 3) -> List[np.ndarray]:
-    """Up to n 5-second windows spread over the file (was: first 5 seconds only)."""
     try:
         try:
             dur = librosa.get_duration(path=path)
@@ -1554,25 +1486,26 @@ def analyze_media(file_bytes: bytes, filename: str, mime_type: str, modality: st
                 if wm is None and int(idx) in wm_check_at:
                     wm = check_invisible_watermark(frame, max_side=1920)
                 pil = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-                frames.append(IMG_TRANSFORM(pil))
-                if n_i % 3 == 0:  # keep ~6 small frames for the pretrained image detectors
+                if IMG_TRANSFORM is not None:
+                    frames.append(IMG_TRANSFORM(pil))
+                if n_i % 3 == 0:
                     small = pil.copy()
                     small.thumbnail((768, 768))
                     preview.append(small)
             cap.release()
-            if not frames:
+            if not preview and not frames:
                 raise ValueError("Could not decode any frames from the video.")
             if wm:
                 wm_label, wm_detail = wm["name"], f"frame watermark, bit match {wm['bit_accuracy']}"
-            if vid_model is not None:
-                with torch.inference_mode():
+            if HAS_TORCH and DEVICE is not None and vid_model is not None and frames:
+                with _no_grad():
                     p = float(torch.sigmoid(vid_model(torch.stack(frames).unsqueeze(0).to(DEVICE))).item())
                 probs.append(p)
                 notes.append(f"local EfficientNet+BiLSTM {p * 100:.1f}%")
-            for name, p in _hf_image_probs(preview):  # frame-level pretrained detectors
+            for name, p in _hf_image_probs(preview):
                 probs.append(p)
                 notes.append(f"{name.split('/')[-1]} (avg of {len(preview)} frames) {p * 100:.1f}%")
-            try:  # AudioSeal on the video's audio track (needs ffmpeg installed)
+            try:
                 seal_score = _audioseal_score(_audio_windows(tmp_path))
                 if seal_score is not None and seal_score >= AUDIOSEAL_THRESHOLD and not wm_label:
                     wm_label, wm_detail = "Meta AudioSeal (audio track)", f"score {seal_score:.2f}"
@@ -1586,9 +1519,9 @@ def analyze_media(file_bytes: bytes, filename: str, mime_type: str, modality: st
             seal_score = _audioseal_score(windows)
             if seal_score is not None and seal_score >= AUDIOSEAL_THRESHOLD:
                 wm_label, wm_detail = "Meta AudioSeal", f"score {seal_score:.2f}"
-            if aud_model is not None:
+            if HAS_TORCH and DEVICE is not None and aud_model is not None:
                 batch = torch.tensor(np.stack(windows), dtype=torch.float32).to(DEVICE)
-                with torch.inference_mode():
+                with _no_grad():
                     p = float(torch.sigmoid(aud_model(batch)).mean().item())
                 probs.append(p)
                 notes.append(f"local Wav2Vec2 {p * 100:.1f}%")
