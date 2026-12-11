@@ -1,0 +1,22 @@
+# secrets
+backend/.env
+
+# python
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# model weights (large) - keep the folder
+backend/weights/*
+!backend/weights/.gitkeep
+
+# node / build output
+node_modules/
+frontend/dist/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
