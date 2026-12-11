@@ -1,5 +1,5 @@
 (function () {
-const API_BASE_URL = "https://origin-x-updated.onrender.com";
+const API_BASE_URL = "https://origin-x-updated.onrender.com/api";
 
   const STORAGE_KEYS = {
     THEME: 'csm_kings_theme_mode',
