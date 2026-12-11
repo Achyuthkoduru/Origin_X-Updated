@@ -27,6 +27,7 @@ from detectors import (  # noqa: E402
     warmup,
 )
 
+# Automatically creates scan_records & contact_messages tables
 try:
     Base.metadata.create_all(bind=engine)
 except Exception as _exc:
@@ -39,10 +40,11 @@ _ENGINE_STATUS: dict = {}
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    # Load models once at startup (in a worker thread) so the first request isn't slow
     global _ENGINE_STATUS
     try:
         _ENGINE_STATUS = await run_in_threadpool(warmup)
-    except Exception as exc:
+    except Exception as exc:  # never let a model-download problem stop the API from starting
         _ENGINE_STATUS = {"warmup_error": str(exc)}
         print(f"[WARN] Warm-up failed, models will lazy-load on first request: {exc}")
     yield
@@ -52,11 +54,13 @@ app = FastAPI(title="OriginX API by Team CSM KINGS — Hybrid C2PA, NLP & Deepfa
 
 
 def require_admin(x_api_key: str = Header(default="")):
+    """Protects destructive endpoints when ADMIN_API_KEY is set in .env."""
     if ADMIN_API_KEY and not secrets.compare_digest(x_api_key, ADMIN_API_KEY):
         raise HTTPException(status_code=401, detail="Invalid or missing API key.")
 
 
 async def read_upload(file: UploadFile, label: str) -> bytes:
+    """Reads in chunks and rejects oversized uploads instead of loading them into RAM."""
     limit = MAX_UPLOAD_MB * 1024 * 1024
     buf = bytearray()
     while True:
@@ -72,6 +76,7 @@ async def read_upload(file: UploadFile, label: str) -> bytes:
 
 
 async def run_detector(fn, *args):
+    """Runs CPU/GPU-heavy detection off the event loop so other requests keep flowing."""
     try:
         return await run_in_threadpool(fn, *args)
     except ValueError as exc:
@@ -80,6 +85,7 @@ async def run_detector(fn, *args):
 
 allowed_origins = [
     "https://originx-updated-frontend.vercel.app",
+    "https://originx-updated-frontend-3rx1.vercel.app",
     "https://csm-kings.netlify.app",
     "http://localhost:5500",
     "http://127.0.0.1:5500",
@@ -93,6 +99,7 @@ if extra_origin and extra_origin not in allowed_origins:
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
+    allow_origin_regex=r"https://.*\.vercel\.app",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -174,6 +181,7 @@ def health_check():
     }
 
 
+@app.get("/history")
 @app.get("/api/history")
 def get_scan_history(limit: int = 100, db: Session = Depends(get_db)):
     records = (
@@ -213,6 +221,7 @@ def get_scan_history(limit: int = 100, db: Session = Depends(get_db)):
     return items
 
 
+@app.delete("/history/{record_id}")
 @app.delete("/api/history/{record_id}")
 def delete_scan_record(record_id: int, db: Session = Depends(get_db), _=Depends(require_admin)):
     record = db.query(ScanRecord).filter(ScanRecord.id == record_id).first()
@@ -223,6 +232,7 @@ def delete_scan_record(record_id: int, db: Session = Depends(get_db), _=Depends(
     return {"status": "deleted", "id": record_id}
 
 
+@app.delete("/history")
 @app.delete("/api/history")
 def clear_all_scan_records(db: Session = Depends(get_db), _=Depends(require_admin)):
     deleted_count = db.query(ScanRecord).delete()
@@ -230,6 +240,7 @@ def clear_all_scan_records(db: Session = Depends(get_db), _=Depends(require_admi
     return {"status": "cleared", "deleted": deleted_count}
 
 
+@app.post("/contact")
 @app.post("/api/contact")
 def submit_contact_message(payload: ContactRequest, db: Session = Depends(get_db)):
     if not payload.name.strip() or not payload.email.strip() or not payload.message.strip():
@@ -246,11 +257,13 @@ def submit_contact_message(payload: ContactRequest, db: Session = Depends(get_db
     return {"status": "saved", "id": msg.id}
 
 
+@app.get("/chat/status")
 @app.get("/api/chat/status")
 def chat_status():
     return assistant_status()
 
 
+@app.post("/chat")
 @app.post("/api/chat")
 async def chat_endpoint(payload: ChatRequest):
     if not payload.message or not payload.message.strip():
@@ -269,12 +282,15 @@ async def chat_endpoint(payload: ChatRequest):
     return {"reply": reply}
 
 
+@app.post("/ocr/scan-text")
 @app.post("/api/ocr/scan-text")
 async def scan_text_ocr_endpoint(file: UploadFile = File(...)):
     file_bytes = await read_upload(file, "scan image")
     return await run_detector(extract_text_from_document_image, file_bytes, file.content_type or "image/png")
 
 
+@app.post("/analyze/text")
+@app.post("/detect/text")
 @app.post("/api/analyze/text")
 @app.post("/api/detect/text")
 async def analyze_text_endpoint(payload: TextAnalyzeRequest, db: Session = Depends(get_db)):
@@ -287,6 +303,7 @@ async def analyze_text_endpoint(payload: TextAnalyzeRequest, db: Session = Depen
     return result
 
 
+@app.post("/detect/image")
 @app.post("/api/detect/image")
 async def detect_image_endpoint(file: UploadFile = File(...), db: Session = Depends(get_db)):
     file_bytes = await read_upload(file, "image")
@@ -300,6 +317,7 @@ async def detect_image_endpoint(file: UploadFile = File(...), db: Session = Depe
     return result
 
 
+@app.post("/detect/video")
 @app.post("/api/detect/video")
 async def detect_video_endpoint(file: UploadFile = File(...), db: Session = Depends(get_db)):
     file_bytes = await read_upload(file, "video")
@@ -314,6 +332,7 @@ async def detect_video_endpoint(file: UploadFile = File(...), db: Session = Depe
     return result
 
 
+@app.post("/detect/audio")
 @app.post("/api/detect/audio")
 async def detect_audio_endpoint(file: UploadFile = File(...), db: Session = Depends(get_db)):
     file_bytes = await read_upload(file, "audio")
@@ -328,6 +347,8 @@ async def detect_audio_endpoint(file: UploadFile = File(...), db: Session = Depe
     return result
 
 
+@app.post("/analyze/media")
+@app.post("/detect/media")
 @app.post("/api/analyze/media")
 @app.post("/api/detect/media")
 async def analyze_media_endpoint(
@@ -360,6 +381,7 @@ async def analyze_media_endpoint(
     return result
 
 
+# Serve built frontend if present; otherwise respond to Render GET/HEAD health checks
 DIST_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "frontend", "dist"))
 if os.path.isdir(DIST_DIR):
     app.mount("/assets", StaticFiles(directory=os.path.join(DIST_DIR, "assets")), name="assets")
